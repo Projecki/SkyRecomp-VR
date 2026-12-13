@@ -4506,13 +4506,21 @@ static bool hud_route(Prog *pr, bool mv) {
     // backgrounds and scene-derived composites are classified by geometry/provenance instead.
     bool reads_scene = false;
     bool reads_screen_rt = false;
-    for (int i = 0; i < pr->fi->ntex && i < 64 && !reads_scene; i++) {
+    const bool preview_shader = fs_hash == 0x410dcdb32cfa1644ull;
+    bool file_preview = false;
+    for (int i = 0; i < pr->fi->ntex && i < 64 && (!reads_scene || preview_shader); i++) {
         NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
         const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
+        // Quest Logs previews can still be GPU-owned after saving. Keep this layout draw
+        // on the same panel as the file labels, including when returning to the title.
+        if (preview_shader && t && t->width == 256 && t->height == 144 && !hud_fullscreen_quad()) {
+            file_preview = true;
+            break;
+        }
         // Async replay may leave the producer and consumer one present generation apart.  Treat either adjacent
         // generation as the live scene; otherwise a cutscene composite can be mistaken for 2D UI and become a
         // floating rectangular card (notably the flare in the void dream sequence).
-        reads_scene = b && b->scene_frame && b->scene_frame <= fr1 + 1 && b->scene_frame + 1 >= fr1 &&
+        reads_scene |= b && b->scene_frame && b->scene_frame <= fr1 + 1 && b->scene_frame + 1 >= fr1 &&
                       !recently_presented(t);
         // Some cutscene bloom/flare chains use an offscreen render target whose scene_frame marker is lost while
         // copying or downsampling it.  It is still screen-derived imagery, not a static UI texture.  Without this
@@ -4525,7 +4533,7 @@ static bool hud_route(Prog *pr, bool mv) {
     // Restrict this exception to that layout shader and its two-texture, non-fullscreen draw; scene composites,
     // including the measured void cutscene effects above, keep their existing stereo routing.
     const bool layout_backdrop = fs_hash == 0x47b40805275c9a4aull && pr->fi->ntex == 2 && !hud_fullscreen_quad();
-    if ((reads_scene || reads_screen_rt) && !layout_backdrop) {
+    if ((reads_scene || reads_screen_rt) && !layout_backdrop && !file_preview) {
         // A live-scene composite is part of the stereo view even when its quad is not the canonical 0..1 shape.
         // The old unit-quad requirement routed cutscene bloom/flares to the HUD, exposing their rectangular bounds.
         // Only an intentionally active world-menu panel may use a scene sample as its frosted HUD backdrop.
