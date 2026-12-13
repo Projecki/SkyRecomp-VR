@@ -1973,7 +1973,7 @@ typedef struct {
     int nbinds;
     VkDescriptorSetLayout set_layout[2];
     VkPipelineLayout layout;
-    bool vs_uses_vid;
+    bool vs_uses_vid, view_instances;
     bool mv;  // (VR multiview: both eyes, multiview.c)
     bool inline_build;  // first wanted by a draw that waits (draw_must_wait): translate and compile right away
     _Atomic int state;  // 0 building, 1 ready, 2 failed
@@ -1998,6 +1998,8 @@ static void save_glsl(const char *src, uint64_t addr, const char *suffix) {
     if (f) { fputs(src, f); fclose(f); }
 }
 
+static uint64_t hmix(uint64_t h, const void *p, size_t n);
+
 static void compile_program(void *arg) {
     Prog *p = arg;
     size_t nv = 0, nf = 0;
@@ -2006,6 +2008,28 @@ static void compile_program(void *arg) {
         static int logged;
         if (logged++ < 10) LOG("[vr] multiview: shader %llx/%llx not rewritten\n", (unsigned long long)p->code[0], (unsigned long long)p->code[1]);
         free(mvs); free(mfs); atomic_store(&p->state, 2); return;
+    }
+    // Sprint dust and water ripples blend a mask (v3) with a sample of the scene (v2).
+    // Its original v2 comes from a mono screen matrix, which picks up a displaced
+    // silhouette in VR. Use this eye's final Vulkan clip position instead. Keeping
+    // w through interpolation lets the existing fragment divide recover screen UV.
+    const uint64_t effect = vr_requested() && p->code[1] ?
+        hmix(1469598103934665603ull, (const void *)(uintptr_t)(p->code[1] + 0x30), 0x200) : 0;
+    if (effect == 0x3cc3bb57a1986947ull || effect == 0x3bb41dfdfcc5cd93ull) {
+        const char *src = mvs ? mvs : p->vi->msl;
+        const char *end = src ? strrchr(src, '}') : NULL;
+        const char fix[] = "  v2.xyz = vec3((gl_Position.xy + gl_Position.ww) * 0.5, gl_Position.w);\n}\n";
+        if (end && strstr(src, "out vec4 v2;") && strstr(src, "gl_Position.y = -gl_Position.y;")) {
+            size_t prefix = (size_t)(end - src);
+            char *adjusted = malloc(prefix + sizeof fix);
+            if (adjusted) {
+                memcpy(adjusted, src, prefix);
+                memcpy(adjusted + prefix, fix, sizeof fix);
+                free(mvs);
+                mvs = adjusted;
+                LOG("[stereo] %s samples eye-local scene colour\n", effect == 0x3bb41dfdfcc5cd93ull ? "water ripple" : "sprint dust");
+            }
+        }
     }
     uint32_t *sv = vk_glsl_to_spirv(mvs ? mvs : p->vi->msl, STAGE_VERTEX, "vs", &nv);
     uint32_t *sf = sv ? vk_glsl_to_spirv(mfs ? mfs : p->fi->msl, STAGE_FRAGMENT, "fs", &nf) : NULL;
@@ -2043,6 +2067,12 @@ static void translate_program(void *arg) {
         atomic_store(&p->state, 2);
         return;
     }
+    // Foliage carries three rows of an instance-to-view transform. Verify
+    // the translated program consumes the projection but skips the view.
+    const char *vs_src = p->vi->msl;
+    p->view_instances = vr_requested() && vs_src && strstr(vs_src, "a4[3]") && strstr(vs_src, "a5[3]") &&
+        strstr(vs_src, "a6[3]") && strstr(vs_src, "cb3[3][2]") &&
+        !strstr(vs_src, "cb3[4][") && !strstr(vs_src, "cb3[5][") && !strstr(vs_src, "cb3[6][");
     p->vs_uses_vid = strstr(p->vi->msl, "gl_VertexIndex") != NULL;
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
@@ -2376,6 +2406,7 @@ static VkImageView feedback_view[4];
 static VkImageView feedback_view1[4];  // (VR multiview draws: eye 1's, else NULL)
 static int nfeedback;
 static uint64_t g_cur_fs_hash;
+static bool g_view_instances;
 static bool g_draw_samples_screen;  // this draw's fragment shader samples a screen-sized GPU-written texture
 static bool g_draw_screen_composite;  // an image-copy quad, despite its perspective camera block
 #define WATER_SURFACE_FS 0xbfc2287ba468fc7full  // (the outdoor water surface's fragment shader)
@@ -2864,6 +2895,18 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
     if (size > r.size && r.size) size = r.size;
     if (size < 16) size = 16;
+    // Outdoor water uses two colour images. Reduce just the normal-map
+    // offset on the refracted image so it cannot drag the bridge into
+    // both eyes. Keep the reflection, tint and surface geometry intact.
+    if (stage == 1 && idx == 2 && g_cur_fs_hash == WATER_SURFACE_FS &&
+        size >= 38 * 16 && vr_stereo_active()) {
+        VkSpan copy = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
+        float *params = (float *)copy.ptr;
+        const float refraction = 0.12f;  // damp the offset without removing surface motion
+        for (int row = 36; row <= 37; ++row)
+            for (int col = 0; col < 3; ++col) params[row * 4 + col] *= refraction;
+        return ubo_span(copy, size);
+    }
     if (g_settings.watercolor_filter != WATERCOLOR_ORIGINAL && stage == 1 && idx == 2) {
         NvnTexture *t = si->ntex ? shader_texture_object(1, &si->tex[0]) : NULL;
         const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
@@ -2927,8 +2970,22 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         size >= 28 * sizeof(float) && vr_stereo_active()) {
         float camera[28];
         const float *source = (const float *)(uintptr_t)r.addr;
+        // The instanced plants already supply view-space positions in attributes 4..6.
+        // Their shader only reads projection from the camera block. The unused view rows
+        // may still contain a previous object's transform, even the singular sky plane.
+        // Derive the stereo correction from the frame's scene camera in this case.
+        float plant_cam[28];
+        const float *projection_input = source;
+        if (!stage && !idx && g_view_instances) {
+            extern bool game_camera_view(float view[12]);
+            extern bool vr_rig_cull_trusted(void);
+            if (vr_rig_cull_trusted() && game_camera_view(plant_cam + 16)) {
+                memcpy(plant_cam, source, 16 * sizeof(float));
+                projection_input = plant_cam;
+            }
+        }
         const bool camera_patched = stage == 1 ? vr_patch_scene_fragment_ubo(vk_vr_eye(), camera, source, size)
-                                               : vr_patch_scene_ubo(vk_vr_eye(), camera, source, size);
+                                               : vr_patch_scene_ubo(vk_vr_eye(), camera, projection_input, projection_input == source ? size : sizeof plant_cam);
         if (camera_patched && stage == 0) {  // VR aiming (runtime/hle/vr_aim.c): the main view's camera per eye
             float ho[12], hr[12];  // (not a hand's or the door's draw: its block was replaced before the eye's)
             if (!vr_rig_hand_blocks(ho, hr) && aim_main_target((int)vk_vr_eye())) {
@@ -4952,6 +5009,9 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
         g_cur_fs_hash = last_hash;
+        g_view_instances = pr->view_instances && st.nattrib >= 7 &&
+            st.nstream > 1 && st.stream[1][1] == 1 && st.stream[1][0] >= 48 &&
+            st.attrib[4] == 0x12e && st.attrib[5] == 0x2012e && st.attrib[6] == 0x4012e;
         // The void cutscene's depth composite uses a perspective camera to place a screen image on a quad.
         // Its source already contains this eye's scene. Replacing that camera with the headset camera projects
         // the image a second time, adding a smaller Link/flare over the correctly rendered world.
