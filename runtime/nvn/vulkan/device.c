@@ -820,6 +820,9 @@ static TexBackend *g_vr_menu_img;  // (this frame: the menu panel's image, for t
 static TexBackend *g_vr_panel_img;  // (this frame: the panel's image - the HUD texture, or it with the menu)
 
 void backend_present(NvnTexture *t) {
+    // A closed menu may never reach menu_render when the desktop mirror is disabled.
+    extern void menu_vr_pump(void);
+    menu_vr_pump();
     pt_last = SDL_GetTicksNS();
     vr_poll();
     pt_mark(PT_POLL);
