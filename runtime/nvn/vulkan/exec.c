@@ -2976,7 +2976,17 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         // Derive the stereo correction from the frame's scene camera in this case.
         float plant_cam[28];
         const float *projection_input = source;
-        if (!stage && !idx && g_view_instances) {
+        // The Skyloft sky glow is a camera-facing quad with zero Z scale. The rig
+        // rejects singular transforms to protect reflection passes. Supply a temporary
+        // third axis for camera selection only, then retain the exact quad transform.
+        const bool sky_glow = !stage && !idx && g_cur_fs_hash == 0xb05c642a735a5933ull &&
+            source[16] > 0 && source[21] > 0 && source[17] == 0 && source[20] == 0 &&
+            source[18] == 0 && source[22] == 0 && source[24] == 0 && source[25] == 0 && source[26] == 0;
+        if (sky_glow) {
+            memcpy(plant_cam, source, sizeof plant_cam);
+            plant_cam[26] = 1.0f;
+            projection_input = plant_cam;
+        } else if (!stage && !idx && g_view_instances) {
             extern bool game_camera_view(float view[12]);
             extern bool vr_rig_cull_trusted(void);
             if (vr_rig_cull_trusted() && game_camera_view(plant_cam + 16)) {
@@ -2986,6 +2996,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         }
         const bool camera_patched = stage == 1 ? vr_patch_scene_fragment_ubo(vk_vr_eye(), camera, source, size)
                                                : vr_patch_scene_ubo(vk_vr_eye(), camera, projection_input, projection_input == source ? size : sizeof plant_cam);
+        if (sky_glow && camera_patched) memcpy(camera + 16, source + 16, 12 * sizeof(float));
         if (camera_patched && stage == 0) {  // VR aiming (runtime/hle/vr_aim.c): the main view's camera per eye
             float ho[12], hr[12];  // (not a hand's or the door's draw: its block was replaced before the eye's)
             if (!vr_rig_hand_blocks(ho, hr) && aim_main_target((int)vk_vr_eye())) {
