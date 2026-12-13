@@ -50,6 +50,7 @@ void vr_pointer_direction(float u, float v, float out[9]) {
 }
 
 // (vr_input.c, once per frame) The right controller's aim pose in the local space.
+static float g_ptr_quat[4];  // guarded by g_ptr_lock with the matching aim matrix
 void vr_pointer_set_aim(bool tracked, const float q[4], const float p[3]) {
     const float x = q[0], y = q[1], z = q[2], w = q[3];
     const float m[16] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), p[0],
@@ -58,7 +59,10 @@ void vr_pointer_set_aim(bool tracked, const float q[4], const float p[3]) {
                          0, 0, 0, 1};
     pthread_mutex_lock(&g_ptr_lock);
     g_ptr_aim_ok = tracked;
-    if (tracked) memcpy(g_ptr_aim, m, sizeof m);
+    if (tracked) {
+        memcpy(g_ptr_aim, m, sizeof m);
+        memcpy(g_ptr_quat, q, sizeof g_ptr_quat);
+    }
     pthread_mutex_unlock(&g_ptr_lock);
 }
 
@@ -172,10 +176,47 @@ bool vr_menu_ray(float *u, float *v, bool *click) {
     return ok && panel_uv_ex(aim, hud, u, v, &inside) && inside;
 }
 
+// OpenXR quaternions are xyzw. Express the current pointing direction in
+// the controller frame captured at Y, including its roll at that instant.
+static void map_relative_uv(uint32_t request, const float q[4], float *u, float *v) {
+    static uint32_t saved;
+    static float ref[4];
+    const float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (!isfinite(n2) || n2 < 1e-12f) return;
+    const float inv = 1.f / sqrtf(n2);
+    const float a = q[0] * inv, b = q[1] * inv, c = q[2] * inv, d = q[3] * inv;
+    if (saved != request) {
+        ref[0] = a;
+        ref[1] = b;
+        ref[2] = c;
+        ref[3] = d;
+        saved = request;
+        *u = *v = 0.5f;
+        return;
+    }
+    // conjugate(ref) * current, applied to the controller's local -Z.
+    const float x = ref[3] * a - ref[0] * d - ref[1] * c + ref[2] * b;
+    const float y = ref[3] * b + ref[0] * c - ref[1] * d - ref[2] * a;
+    const float z = ref[3] * c - ref[0] * b + ref[1] * a - ref[2] * d;
+    const float w = ref[3] * d + ref[0] * a + ref[1] * b + ref[2] * c;
+    const float dx = -2.f * (x * z + y * w), dy = 2.f * (x * w - y * z), depth = 1.f - 2.f * (x * x + y * y);
+    // Angular displacement stays finite at 90 degrees. Retain the existing
+    // edge angles atan(0.8) and atan(0.45) without dividing by forward depth.
+    const float radial = hypotf(dx, dy);
+    if (radial < 1e-6f) {
+        if (depth > 0.f) *u = *v = 0.5f;
+        return;
+    }
+    const float k = atan2f(radial, depth) / radial;
+    *u = fminf(1.f, fmaxf(0.f, 0.5f + dx * k / (2.f * atanf(0.8f))));
+    *v = fminf(1.f, fmaxf(0.f, 0.5f - dy * k / (2.f * atanf(0.45f))));
+}
+
 static bool panel_pointer(SkyJoyConSensor *s) {
     pthread_mutex_lock(&g_ptr_lock);
     const bool on = panel_pointer_on() && g_ptr_aim_ok && g_ptr_hud_ok;
-    float aim[16], hud[16];
+    float aim[16], hud[16], sample_q[4];
+    memcpy(sample_q, g_ptr_quat, sizeof sample_q);
     memcpy(aim, g_ptr_aim, sizeof aim);
     memcpy(hud, g_ptr_hud, sizeof hud);
     pthread_mutex_unlock(&g_ptr_lock);
@@ -217,11 +258,15 @@ static bool panel_pointer(SkyJoyConSensor *s) {
                                      2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y), p[2],
                                      0, 0, 0, 1};
                 memcpy(aim, m, sizeof aim);
+                memcpy(sample_q, out, sizeof sample_q);
             }
         }
     }
     float u, v;
     if (!panel_uv(aim, hud, &u, &v)) return false;
+    extern _Atomic uint32_t map_ray_request;
+    const uint32_t request = atomic_load(&map_ray_request);
+    if (request) map_relative_uv(request, sample_q, &u, &v);
     {   // (diagnostics) every half second while the pointer is active: the panel point, the ray, the panel
         static uint64_t next;
         const uint64_t now = SDL_GetTicksNS();

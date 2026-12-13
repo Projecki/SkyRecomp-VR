@@ -809,6 +809,8 @@ static void fill_state(Cpu *c, uint32_t attributes) {
         lx = st[0], ly = st[1], rx = st[2], ry = st[3];
     }
     b = free_camera_input(b, &rx, &ry, now, menu || mouse_sword);
+    extern uint64_t motion_map_reset(uint64_t);
+    b = motion_map_reset(b);
     b &= ~(0xfull << 20);
     if (rx < -16000) b |= 1ull << 20;
     if (ry > 16000) b |= 1ull << 21;

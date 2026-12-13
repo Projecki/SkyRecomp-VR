@@ -680,13 +680,25 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         vr_rig_set_aim(s.active && r->tracked, pose);
     }
     menu_input(&s);
-    if (s.active) {  // The right stick's up / down is the d-pad's (pushed past 0.6, let go below 0.4); not the game's.
+    extern bool vr_map_fullscreen(void);
+    const bool map_open = s.active && vr_map_fullscreen();
+    if (s.active) {
         static int held;  // (1 up, -1 down)
         const float x = s.stick[1][0], y = s.stick[1][1];
-        if (!held && fabsf(y) > 0.6f && fabsf(y) > fabsf(x)) held = y > 0 ? 1 : -1;
-        else if (held && held * y < 0.4f) held = 0;
-        if (held) s.buttons |= held > 0 ? SKY_JC_UP : SKY_JC_DOWN;
-        s.stick[1][1] = 0;
+        // Keep both axes analog in the map. Closing mid-zoom must not trigger Fi or dowsing.
+        static bool wait_center;
+        if (map_open) {
+            held = 0;
+            wait_center = fabsf(x) >= 0.4f || fabsf(y) >= 0.4f;
+        } else if (wait_center) {
+            if (fabsf(x) < 0.4f && fabsf(y) < 0.4f) wait_center = false;
+            s.stick[1][0] = s.stick[1][1] = 0;
+        } else {
+            if (!held && fabsf(y) > 0.6f && fabsf(y) > fabsf(x)) held = y > 0 ? 1 : -1;
+            else if (held && held * y < 0.4f) held = 0;
+            if (held) s.buttons |= held > 0 ? SKY_JC_UP : SKY_JC_DOWN;
+            s.stick[1][1] = 0;
+        }
     }
     {   // The game walks Link relative to its own camera; in the headset the player looks around with the head.
         // During gameplay the left stick is turned by how far the eyes look from the game camera: forward walks
@@ -696,7 +708,7 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         if (mode < 0) { const char *e = getenv("SKYRECOMP_VR_STICK_FOLLOWS"); mode = e && !strcmp(e, "camera") ? 0 : 1; }
         extern bool player_eye(float eye[3]);
         extern float vr_rig_view_yaw(void);
-        const bool paused = *(const volatile uint32_t *)(uintptr_t)(MAIN_BASE + 0x1827370) != 0;
+        const bool paused = map_open || *(const volatile uint32_t *)(uintptr_t)(MAIN_BASE + 0x1827370) != 0;
         if (mode && s.active && !paused && player_eye(NULL)) {
             // VR Options > Movement Direction: the head, or where the left / right controller points (the head
             // while that controller points too steeply up or down, or isn't tracked)
@@ -711,7 +723,7 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         }
         // (a menu over the live world - Gear, map: the left stick walked Link behind it; menus pick with the pointer)
         extern bool vr_world_menu_active(void);
-        if (paused && vr_world_menu_active()) s.stick[0][0] = s.stick[0][1] = 0;
+        if (!map_open && paused && vr_world_menu_active()) s.stick[0][0] = s.stick[0][1] = 0;
         if (!paused) climb_update(&s);  // (physical climbing: after the stick's turn - up the ladder is up)
         if (!paused) sheath_update(&s);  // (physical sheathing: the sword over the right shoulder)
         if (!paused) shield_update(&s);  // (the grips free: the left grip raises the shield)
