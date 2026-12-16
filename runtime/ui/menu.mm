@@ -1396,6 +1396,10 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool in_game, v
     g_font = f0, g_font_big = f1;
 }
 
+extern "C" void menu_vr_pump(void) {
+    if (g_vr_close.exchange(false) && g_open.load()) set_open(false);  // (VR controllers: B)
+    if (g_vr_toggle.exchange(false) && g_kbd.load() != 1) set_open(!g_open.load());  // (VR: left stick click, held)
+}
 #ifdef __APPLE__
 void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> target) {
     const double tw = target.width, th = target.height;
@@ -1403,8 +1407,7 @@ void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> targ
 void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     const double tw = target_w, th = target_h;
 #endif
-    if (g_vr_close.exchange(false) && g_open.load()) set_open(false);  // (VR controllers: B)
-    if (g_vr_toggle.exchange(false) && g_kbd.load() != 1) set_open(!g_open.load());  // (VR: left stick click, held)
+    menu_vr_pump();
     bool open = g_open.load();
     bool inv = !open && inventory_overlay_wanted();
     bool trk = !open && tracker_overlay_wanted();
