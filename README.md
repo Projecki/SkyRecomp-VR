@@ -1,5 +1,3 @@
-A new VR mod has appeared, and it looks quite a bit better than ours. Keep an eye on it! https://www.reddit.com/r/virtualreality/s/muJVbTgEkp
-
 > [!IMPORTANT]
 >
 > AI DISCLOSURE
