@@ -4300,8 +4300,15 @@ void vk_hud_present(NvnTexture *screen) {
     // Do not resurrect the previous panel during a scene-less fade.  The HUD image is persistent, so merely having
     // a backend does not mean this frame supplied panel content.  Real full-screen 2D screens (map, file select,
     // menus) contain layout draws; an all-screen fade does not.
-    if (!vk_hud_layer_on() || !hud_full2d() || g_scene_since_present || g_fullscreen_2d_since_present || g_fullscreen_quad_frame ||
+    if (!vk_hud_layer_on() || !hud_full2d() || g_scene_since_present ||
         g_2d_content == 0 || !screen || !screen->backend) return;
+    // The map draws its parchment full-screen before the layout. Only exempt
+    // a populated map from fade suppression, never a blank transition.
+    extern bool vr_map_fullscreen(void);
+    if (g_fullscreen_2d_since_present || g_fullscreen_quad_frame) {
+        if (!vr_map_fullscreen()) return;
+        g_fullscreen_2d_since_present = g_fullscreen_quad_frame = false;
+    }
     NvnTexture *hud = hud_texture(screen);
     TexBackend *d = vk_tex(hud, true), *s = (TexBackend *)screen->backend;
     float u = fminf(s->sx, s->sy);
@@ -6950,7 +6957,13 @@ void backend_execute(uint64_t handle) {
     PROF_T0();
     // The first list of a frame begins the OpenXR frame: one pose sample for both eyes of every list in it.
     float vr_sx, vr_sy;
-    if (vr_running() && vr_render_scale(&vr_sx, &vr_sy)) renderer_set_scale(vr_sx, vr_sy);
+    if (vr_running() && vr_render_scale(&vr_sx, &vr_sy)) {
+        extern bool vr_map_fullscreen(void);
+        // The flat map uses one scale for both axes. Eye targets are nearly square.
+        // Match the 1920x1080 panel exactly, including intermediate targets.
+        if (vr_map_fullscreen()) vr_sy = vr_sx = 1.f;
+        renderer_set_scale(vr_sx, vr_sy);
+    }
     const bool stereo_list = vr_running() && vr_frame_begin();  // (xrWaitFrame for the frame's first list)
     const uint64_t list_t0 = SDL_GetTicksNS();
     if (stereo_list) exec_list_stereo(handle);

@@ -183,6 +183,11 @@ static void scene_trace(void) {
         only ? " - vtables main+" : "", only ? line : "");
 }
 
+// The map alone sets bit 4 when it suspends world drawing.
+bool vr_map_fullscreen(void) {
+    return (*(volatile uint32_t *)(uintptr_t)DRAW_MASK & 0x10u) != 0;
+}
+
 // A menu pauses the game and the frozen world is re-entered (this frame or the last).
 // It stays so for half a second after: a closing menu keeps fading out once the game runs again, and its layers
 // must keep their routing (else, for those frames, its full-screen layers flashed flat over the whole view).

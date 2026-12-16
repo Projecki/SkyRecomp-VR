@@ -149,7 +149,60 @@ static void vr_auto_calibration(Cpu *c) {
     }
 }
 
+// Capture the physical ray on Y, then repair the native pointer baseline
+// independently. A previous Y outside the map can have displaced that baseline.
+// The file selector and in-game pause panels use the same native pointer.
+static int pointer_context(void) {
+    extern bool motion_joycon_mode(void), vr_menu_pointer_active(void), vr_map_fullscreen(void),
+        menu_input_captured(void);
+    if (!vr_requested() || !atomic_load(&cal_initial_done) || cal_running() || !motion_joycon_mode() ||
+        menu_input_captured() || !vr_menu_pointer_active())
+        return 0;
+    return vr_map_fullscreen() ? 2 : 1;
+}
+static _Atomic int reset_context;
+static _Atomic uint64_t map_zero_start;
+static bool map_centering(void) {
+    const uint64_t start = atomic_load(&map_zero_start);
+    if (!start) return false;
+    const uint64_t now = cal_now();
+    return now >= start && now - start < CAL_SETTLE_FRAMES + 12 && atomic_load(&reset_context) != 0 &&
+           pointer_context() == atomic_load(&reset_context);
+}
+_Atomic uint32_t map_ray_request;
+static uint32_t map_ray_generation;
+static bool map_y_down, swallow_y;
+uint64_t motion_map_reset(uint64_t buttons) {
+    const uint64_t y = 1ull << 3;
+    const bool down = (buttons & y) != 0;
+    const bool edge = down && !map_y_down;
+    map_y_down = down;
+    if (!down) swallow_y = false;
+    const int context = pointer_context();
+    if (context != atomic_load(&reset_context)) {
+        atomic_store(&reset_context, context);
+        atomic_store(&map_zero_start, 0);
+        atomic_store(&map_ray_request, 0);
+    }
+    if (!context) {
+        return swallow_y ? buttons & ~y : buttons;
+    }
+    if (down) swallow_y = true;
+    const uint64_t now = cal_now();
+    if (edge) {
+        atomic_store(&map_ray_request, ++map_ray_generation);
+        if (!map_centering()) atomic_store(&map_zero_start, now);
+    }
+    buttons &= ~y;
+    const uint64_t start = atomic_load(&map_zero_start);
+    if (start && now >= start + CAL_SETTLE_FRAMES && now < start + CAL_SETTLE_FRAMES + 6) buttons |= y;
+    return buttons;
+}
 RT_ON_RESET(motion_calibration_reset) {
+    atomic_store(&reset_context,0);
+    atomic_store(&map_zero_start,0);
+    atomic_store(&map_ray_request, 0);
+    map_y_down = swallow_y = false;
     atomic_store(&cal_in_run, false);
     atomic_store(&cal_state, 0);
     atomic_store(&cal_last_call, 0);
@@ -333,7 +386,14 @@ static bool test_sample(uint8_t device, SensorState *s) {
 static void motion_sample(uint8_t device, SensorState *s) {
     s->accel[2] = -1.0f;
     s->direction[0] = s->direction[4] = s->direction[8] = 1.0f;
-    if (device == DEVICE_RIGHT && auto_calibrating()) {
+    const bool map_reset = device == DEVICE_RIGHT && map_centering();
+    if (device == DEVICE_RIGHT && (auto_calibrating() || map_reset)) {
+        // Keep sampling the tracked quaternion during the native calibration.
+        // Otherwise the reference would be taken half a second after the press.
+        if (map_reset) {
+            VrJoyConSensor tracked;
+            (void)vr_joycon_sensor(device, &tracked);
+        }
         // Bias the hidden baseline slightly toward the top of the panel.  The game's accepted pointer cone is
         // asymmetric after calibration; using its geometric centre left a narrow unreachable strip at the bottom.
         // Moving the baseline (rather than amplifying live poses) preserves the cone and shifts its usable range.

@@ -1844,7 +1844,7 @@ static bool eye_quad_mvp(int eye, const float m[16], float hx, float hy, float o
 }
 
 // The quad layer's pose: vr_hud.h's world-from-HUD matrix from the head (between the eyes), in the local space.
-static XrPosef hud_pose(void) {
+static XrPosef hud_pose(bool map_panel) {
     const XrPosef *a = &frame.views[0].pose, *b = &frame.views[1].pose;
     const float x = a->orientation.x, y = a->orientation.y, z = a->orientation.z, w = a->orientation.w;
     const float head[16] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), (a->position.x + b->position.x) / 2,
@@ -1856,7 +1856,7 @@ static XrPosef hud_pose(void) {
     extern bool vr_menu_pointer_active(void);  // (vr_controls.c: the panel holds still while it is in use)
     extern bool menu_is_open(void), menu_on_vr_panel(void);
     extern bool vr_game_paused_recently(void);  // (vr_controls.c: a closing menu fades out after the pause ends)
-    g_vr_hud_hold = vr_menu_pointer_active() || g_cinema || vr_game_paused_recently();  // (a cutscene's screen too)
+    g_vr_hud_hold = map_panel || vr_menu_pointer_active() || g_cinema || vr_game_paused_recently();  // (a cutscene's screen too)
     ComputeHUDQuadMatrixDelta(m, head, NULL, dt);
     memcpy(g_hud_world, m, sizeof g_hud_world);
     g_hud_world_ok = true;
@@ -1967,7 +1967,7 @@ static bool wrist_hud_glanced(int hand, XrPosef panel) {
 // same list (vr_mirror_layers) - so whatever the headset shows, the mirror shows, without per-layer mirror code.
 // Built from what was acquired and copied this frame; vr_frame_end then drops any whose release failed.
 static struct {
-    bool built, proj, hud, menu, beam, use_wrist, panel_in_eyes, marker, wrist_right_shown;
+    bool built, proj, hud, map_panel, menu, beam, use_wrist, panel_in_eyes, marker, wrist_right_shown;
     uint32_t wrist_count;
     XrCompositionLayerProjectionView pv[2];
     XrCompositionLayerProjection layer;
@@ -2012,12 +2012,14 @@ static void build_layers(void) {
     // The HUD panel (vr_record_hud_copy): over the eyes, blended by its (premultiplied) alpha; opaque for a
     // full-screen 2D frame (the map), in front of the frozen world.
     fl.hud = frame.hud_acquired && frame.hud_copied;
+    extern bool vr_map_fullscreen(void);
+    fl.map_panel = fl.hud && frame.hud_opaque && vr_map_fullscreen();
     const float hud_w = 1.6f * g_vr_hud_config.hud_scale * hud_size_factor();
     fl.quad = (XrCompositionLayerQuad){.type = XR_TYPE_COMPOSITION_LAYER_QUAD, .space = local_space,
                                        .layerFlags = frame.hud_opaque ? 0 : XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                                        .eyeVisibility = XR_EYE_VISIBILITY_BOTH,
                                        .subImage = {.swapchain = hud_swapchain, .imageRect = {{0, 0}, {HUD_W, HUD_H}}, .imageArrayIndex = 0},
-                                       .pose = fl.hud ? hud_pose() : (XrPosef){{0, 0, 0, 1}, {0, 0, 0}},
+                                       .pose = fl.hud ? hud_pose(fl.map_panel) : (XrPosef){{0, 0, 0, 1}, {0, 0, 0}},
                                        .size = {hud_w, hud_w * HUD_H / HUD_W}};
     // The settings menu's panel and the beam (menu_panel_update, vr_record_menu_copy), in front of everything.
     fl.menu = menu_acquired && menu_copied && g_menu_placed;
@@ -2149,6 +2151,9 @@ bool vr_eye_panel(int eye, void **image, uint32_t *width, uint32_t *height, uint
     if (quad < 0) quad = getenv("SKYRECOMP_VR_PANEL_QUAD") != NULL;
     if (quad || eye < 0 || eye > 1 || !frame.begun || !frame.stereo || !frame.acquired || !frame.copied) return false;
     build_layers();
+    // The frozen background carries the old eye poses. Compositing a live view into it
+    // would reproject the map twice. Submit its local-space quad separately instead.
+    if (fl.map_panel) return false;
     if (!fl.hud || !layer_quad_mvp_eye(eye, &fl.quad_full, false, mvp)) return false;
     fl.panel_in_eyes = true;
     *image = (void *)images[frame.image].image;
